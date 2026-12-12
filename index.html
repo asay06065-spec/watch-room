@@ -61,6 +61,16 @@
       #bar button { width: 38px; }
       #time { font-size: .75rem; }
     }
+    #subtitles {
+      width: 7.4rem; max-width: 30vw; padding: .45rem .3rem; font: inherit; font-size: .9rem;
+      color: #f3f4f6; border: 1px solid #45494f; border-radius: 6px; background: #202326;
+      cursor: pointer; text-overflow: ellipsis;
+    }
+    #subtitles:focus-visible { outline: 2px solid #70e0bd; outline-offset: 2px; }
+    @media (max-width: 520px) {
+      #bar:has(#subtitles:not([hidden])) #time { order: -2; flex-basis: 100%; }
+      #subtitles { width: 6.5rem; font-size: .82rem; max-width: 35vw; }
+    }
     #library { display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; padding:.45rem 0; }
     #library select { flex:1; min-width: min(100%, 15rem); max-width:100%; padding:.6rem; font:inherit;
       border:1px solid #45494f; border-radius:6px; background:#202326; }
@@ -104,6 +114,7 @@
         </svg>
       </button>
       <input id="volume" type="range" min="0" max="100" value="100" aria-label="音量">
+      <select id="subtitles" aria-label="字幕" title="字幕" hidden><option value="">字幕关闭</option></select>
       <button id="full" type="button" title="全屏" aria-label="全屏">
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path class="enter" d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/>
@@ -314,6 +325,59 @@
       player.addEventListener("volumechange", showVolume);
       player.addEventListener("loadedmetadata", showVolume);
 
+      const subtitles = document.querySelector("#subtitles");
+      const captionChoices = new Map();
+      let observedTracks;
+      let captionList = [];
+      let captionTimer;
+      const captionId = t => JSON.stringify([t.language, t.label]);
+      function chooseCaptions(selected) {
+        for (const t of captionList) {
+          // Keep the last cue loaded while captions are off, including on paused frames.
+          if (selected && t !== selected && t.mode !== "disabled") t.mode = "disabled";
+          if (!selected && t.mode === "showing") t.mode = "hidden";
+        }
+        if (selected && selected.mode !== "showing") selected.mode = "showing";
+        subtitles.value = selected ? captionId(selected) : "";
+      }
+      function updateCaptions() {
+        const tracks = player.textTracks;
+        if (observedTracks !== tracks) {
+          for (const event of ["addtrack", "removetrack", "change"]) {
+            observedTracks?.removeEventListener(event, scheduleCaptions);
+            tracks?.addEventListener(event, scheduleCaptions);
+          }
+          observedTracks = tracks;
+        }
+        const next = Array.from(tracks || []).filter(t => t.kind === "subtitles" || t.kind === "captions");
+        if (next.length !== captionList.length || next.some((t, i) => captionList[i] !== t)) {
+          captionList = next;
+          subtitles.replaceChildren(new Option("字幕关闭", ""));
+          for (const t of next) {
+            subtitles.add(new Option(t.label || t.language || "字幕", captionId(t)));
+          }
+        }
+        subtitles.hidden = !next.length;
+        if (!next.length) return;
+        const preferred = captionChoices.get(currentVideo);
+        const selected = preferred === undefined
+          ? next.find(t => t.label === "中英双语") || next.find(t => t.mode === "showing")
+          : next.find(t => captionId(t) === preferred);
+        chooseCaptions(selected);
+      }
+      function scheduleCaptions() {
+        clearTimeout(captionTimer);
+        captionTimer = setTimeout(updateCaptions, 35);
+      }
+      subtitles.addEventListener("change", () => {
+        captionChoices.set(currentVideo, subtitles.value);
+        chooseCaptions(captionList.find(t => captionId(t) === subtitles.value));
+        subtitles.blur();
+        reveal();
+      });
+      for (const event of ["loadstart", "loadedmetadata", "loadeddata", "canplay", "playing"]) {
+        player.addEventListener(event, scheduleCaptions);
+      }
       let idleTimer;
       let holding = false;
       function reveal() {
@@ -321,7 +385,7 @@
         clearTimeout(idleTimer);
         if (!screen.matches(":fullscreen, .expanded")) return;
         idleTimer = setTimeout(() => {
-          if (!holding && !needsClick && !busy && document.activeElement !== password) {
+          if (!holding && !needsClick && !busy && document.activeElement !== password && document.activeElement !== subtitles) {
             screen.classList.add("idle");
           } else {
             reveal();
@@ -387,6 +451,9 @@
           progress.value = 0;
           progress.disabled = true;
           time.textContent = "00:00 / --:--";
+          subtitles.hidden = true;
+          captionList = [];
+          scheduleCaptions();
           if (same && player.readyState) player.currentTime = 0;
           else player.setAttribute("playback-id", video);
           if (!id && hostMode) {
