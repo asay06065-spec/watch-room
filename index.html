@@ -27,18 +27,37 @@
     #screen:is(:fullscreen,.expanded) #host { margin: 0; padding: 0 .5rem; }
     #screen:is(:fullscreen,.expanded) #host-status { display: inline; }
     #host { padding: .5rem; margin: 0; }
-    @media(max-width: 540px) {
+    #audience { color: #70e0bd; font-size: .95rem; margin-left: .8rem; white-space: nowrap; }
+    #volume { width: clamp(65px, 10vw, 110px); accent-color: #70e0bd; padding: 0; cursor: pointer; }
+    #mute { min-width: 4.8rem; }
+    #screen:is(:fullscreen,.expanded) :is(#host,#bar,#join) {
+      position: absolute; left: 0; right: 0; z-index: 2;
+      background: #08090adb; transition: opacity .2s;
+    }
+    #screen:is(:fullscreen,.expanded) #host { top: 0; padding: .6rem; }
+    #screen:is(:fullscreen,.expanded) #bar { bottom: 0; padding-bottom: max(.6rem, env(safe-area-inset-bottom)); }
+    #screen:is(:fullscreen,.expanded) #join { top: 45%; margin: auto; width: fit-content; }
+    #screen.idle, #screen.idle * { cursor: none; }
+    #screen.idle :is(#host,#bar) { opacity: 0; pointer-events: none; }
+    #screen.idle mux-player { pointer-events: none; }
+    @media(max-width: 800px) {
       #bar { gap: .3rem; flex-wrap: wrap; }
       #progress { order: -1; flex-basis: 100%; }
       #full { margin-left: auto; }
       #key { width: 9rem; }
+    }
+    @media(max-width: 440px) {
+      #bar { gap: .15rem; padding-inline: .3rem; }
+      #bar button { padding: .4rem; margin: 0; font-size: .8rem; }
+      #mute { min-width: 3.6rem; }
+      #time { font-size: .75rem; }
     }
     [hidden] { display: none !important; }
   </style>
 </head>
 <body>
   <main>
-    <h1>同步放映室</h1>
+    <h1>同步放映室<span id="audience" hidden>在线观众 —</span></h1>
     <p id="status" role="status">请打开房主发给你的完整放映链接。</p>
     <section id="screen" hidden>
     <button id="join" type="button" hidden>加入放映</button>
@@ -53,6 +72,8 @@
     <div id="bar" hidden>
       <span id="time">00:00 / --:--</span>
       <input id="progress" type="range" min="0" max="1" step="0.1" value="0" disabled aria-label="放映进度">
+      <button id="mute" type="button" aria-label="静音">音量 100%</button>
+      <input id="volume" type="range" min="0" max="100" value="100" aria-label="音量">
       <button id="full" type="button">全屏</button>
     </div>
     </section>
@@ -89,6 +110,18 @@
       const progress = document.querySelector("#progress");
       const full = document.querySelector("#full");
       const password = document.querySelector("#key");
+      const audience = document.querySelector("#audience");
+      const volume = document.querySelector("#volume");
+      const mute = document.querySelector("#mute");
+      audience.hidden = !hostMode;
+      let viewer = crypto.randomUUID();
+      if (!hostMode) {
+        try {
+          const storageKey = "viewer:" + endpoint.pathname;
+          viewer = localStorage.getItem(storageKey) || viewer;
+          localStorage.setItem(storageKey, viewer);
+        } catch { /* 存储被禁用时按页面统计 */ }
+      }
       screen.hidden = false;
       let previewing = false;
       let busy = false;
@@ -100,6 +133,7 @@
 
       async function request(action, key, position) {
         const url = new URL(endpoint);
+        if (joined && !hostMode) url.searchParams.set("viewer", viewer);
         const options = { signal: AbortSignal.timeout(8000) };
         if (action) {
           url.searchParams.set("action", action);
@@ -112,6 +146,9 @@
         const data = await response.json();
         if (!state || data.revision > state.revision ||
             (data.revision === state.revision && data.now >= state.now)) {
+          if (hostMode && Number.isInteger(data.viewers)) {
+            audience.textContent = "在线观众 " + data.viewers + " 人";
+          }
           state = { ...data, receivedAt: performance.now() };
         }
         applyState();
@@ -149,8 +186,63 @@
         control("seek", progress.valueAsNumber);
       });
 
+      let audibleVolume = 1;
+      function showVolume() {
+        if (player.volume > 0) audibleVolume = player.volume;
+        const level = player.muted ? 0 : Math.round(player.volume * 100);
+        volume.value = level;
+        mute.textContent = level ? "音量 " + level + "%" : "已静音";
+        mute.setAttribute("aria-label", level ? "静音" : "恢复声音");
+      }
+      volume.addEventListener("input", () => {
+        const value = volume.valueAsNumber / 100;
+        player.volume = value;
+        player.muted = value === 0;
+        showVolume();
+      });
+      mute.addEventListener("click", () => {
+        if (player.muted || player.volume === 0) {
+          player.volume = audibleVolume;
+          player.muted = false;
+        } else {
+          player.muted = true;
+        }
+        showVolume();
+      });
+      player.addEventListener("volumechange", showVolume);
+      player.addEventListener("loadedmetadata", showVolume);
+
+      let idleTimer;
+      let holding = false;
+      function reveal() {
+        screen.classList.remove("idle");
+        clearTimeout(idleTimer);
+        if (!screen.matches(":fullscreen, .expanded")) return;
+        idleTimer = setTimeout(() => {
+          if (!holding && !needsClick && !busy && document.activeElement !== password) {
+            screen.classList.add("idle");
+          } else {
+            reveal();
+          }
+        }, 3000);
+      }
+      screen.addEventListener("pointerdown", () => {
+        holding = true;
+        reveal();
+      });
+      for (const name of ["pointerup", "pointercancel", "blur"]) {
+        window.addEventListener(name, () => {
+          holding = false;
+          reveal();
+        });
+      }
+      for (const name of ["pointermove", "focusin", "keydown"]) {
+        screen.addEventListener(name, reveal);
+      }
       function updateFullLabel() {
+        reveal();
         const expanded = document.fullscreenElement === screen || screen.classList.contains("expanded");
+        audience.hidden = !hostMode || expanded;
         full.textContent = expanded ? "退出全屏" : "全屏";
       }
       document.addEventListener("fullscreenchange", updateFullLabel);
@@ -200,6 +292,7 @@
           player.play().catch(error => {
             if (error.name === "AbortError" || mediaFailed || !state.playing) return;
             needsClick = true;
+            reveal();
             join.textContent = "点击开始播放";
             join.hidden = false;
           }).finally(() => { starting = false; });
@@ -253,6 +346,7 @@
         try {
           await request();
         } catch {
+          audience.textContent = "在线观众 —";
           if (joined) player.pause();
           if (!mediaFailed) status.textContent = "连接中断，正在重试…";
         } finally {
