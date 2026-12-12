@@ -33,8 +33,7 @@
     const workerOrigin = "https://watch-room-control.asay06065.workers.dev";
     const params = new URLSearchParams(location.hash.slice(1));
     const id = params.get("id");
-    const token = params.get("token");
-    const start = Date.parse(params.get("start") ?? "");
+    const session = params.get("room") || Date.parse(params.get("start") ?? "") || "1";
     const hostMode = new URLSearchParams(location.search).get("host") === "1";
     const status = document.querySelector("#status");
     const join = document.querySelector("#join");
@@ -42,9 +41,9 @@
     const hostStatus = document.querySelector("#host-status");
     const player = document.querySelector("#player");
 
-    if (id && token && Number.isFinite(start)) {
+    if (id && /^[a-zA-Z0-9_-]+$/.test(id)) {
       status.textContent = "正在连接放映室…";
-      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([id, start])));
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([id, session])));
       const room = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
       const endpoint = new URL(`/rooms/${room}`, workerOrigin);
       const loaded = await Promise.race([
@@ -120,7 +119,8 @@
       player.addEventListener("loadedmetadata", applyState);
       player.addEventListener("error", () => {
         mediaFailed = true;
-        status.textContent = "视频加载失败，请检查签名播放 ID 和邀请链接的有效期。";
+        join.hidden = true;
+        status.textContent = "视频加载失败，请确认 Mux 视频已就绪、播放 ID 为 Public 且网络正常。";
       });
       host.hidden = !hostMode;
       host.addEventListener("submit", async event => {
@@ -136,7 +136,6 @@
         }
       });
 
-      player.setAttribute("playback-token", token);
       player.setAttribute("playback-id", id);
       async function poll() {
         try {
@@ -145,7 +144,7 @@
           if (joined) player.pause();
           if (!mediaFailed) status.textContent = "连接中断，正在重试…";
         } finally {
-          setTimeout(poll, 2000);
+          if (!mediaFailed) setTimeout(poll, 2000);
         }
       }
       poll();
