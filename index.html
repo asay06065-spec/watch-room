@@ -12,6 +12,27 @@
     form { margin-bottom: 1rem; }
     button, input { font: inherit; padding: .6rem; margin: .25rem; }
     mux-player { display: block; width: 100%; aspect-ratio: 16 / 9; --controls: none; }
+    #screen { background: #08090a; border-radius: 12px; overflow: hidden; }
+    #bar { display: flex; gap: .75rem; align-items: center; padding: .6rem .9rem; }
+    #progress { flex: 1; min-width: 0; padding: 0; accent-color: #70e0bd; }
+    #progress:enabled { cursor: pointer; }
+    #progress:disabled { opacity: .85; }
+    #time { font-size: .88rem; font-variant-numeric: tabular-nums; }
+    button { cursor: pointer; border-radius: 6px; border: 0; }
+    #screen:fullscreen, #screen.expanded {
+      display: flex; flex-direction: column; border-radius: 0; background: black;
+    }
+    #screen.expanded { position: fixed; inset: 0; z-index: 100; }
+    #screen:is(:fullscreen,.expanded) mux-player { flex: 1; min-height: 0; height: 0; }
+    #screen:is(:fullscreen,.expanded) #host { margin: 0; padding: 0 .5rem; }
+    #screen:is(:fullscreen,.expanded) #host-status { display: inline; }
+    #host { padding: .5rem; margin: 0; }
+    @media(max-width: 540px) {
+      #bar { gap: .3rem; flex-wrap: wrap; }
+      #progress { order: -1; flex-basis: 100%; }
+      #full { margin-left: auto; }
+      #key { width: 9rem; }
+    }
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -19,6 +40,7 @@
   <main>
     <h1>同步放映室</h1>
     <p id="status" role="status">请打开房主发给你的完整放映链接。</p>
+    <section id="screen" hidden>
     <button id="join" type="button" hidden>加入放映</button>
     <form id="host" hidden>
       <label>房主口令 <input id="key" type="password" required autocomplete="off"></label>
@@ -28,6 +50,12 @@
     </form>
     <mux-player id="player" stream-type="on-demand" preload="metadata"
                 nohotkeys hidden></mux-player>
+    <div id="bar" hidden>
+      <span id="time">00:00 / --:--</span>
+      <input id="progress" type="range" min="0" max="1" step="0.1" value="0" disabled aria-label="放映进度">
+      <button id="full" type="button">全屏</button>
+    </div>
+    </section>
   </main>
   <script type="module">
     const workerOrigin = "https://watch-room-control.asay06065.workers.dev";
@@ -55,17 +83,27 @@
     }
 
     function setup(endpoint) {
+      const screen = document.querySelector("#screen");
+      const bar = document.querySelector("#bar");
+      const time = document.querySelector("#time");
+      const progress = document.querySelector("#progress");
+      const full = document.querySelector("#full");
+      const password = document.querySelector("#key");
+      screen.hidden = false;
+      let previewing = false;
+      let busy = false;
       let state;
       let joined = false;
       let needsClick = false;
       let starting = false;
       let mediaFailed = false;
 
-      async function request(action, key) {
+      async function request(action, key, position) {
         const url = new URL(endpoint);
         const options = { signal: AbortSignal.timeout(8000) };
         if (action) {
           url.searchParams.set("action", action);
+          if (action === "seek") url.searchParams.set("position", position);
           options.method = "POST";
           options.headers = { Authorization: `Bearer ${key}` };
         }
@@ -79,16 +117,74 @@
         applyState();
       }
 
+      function format(seconds) {
+        const whole = Math.floor(seconds);
+        const hours = Math.floor(whole / 3600);
+        const minutes = String(Math.floor(whole / 60) % 60).padStart(2, "0");
+        const rest = String(whole % 60).padStart(2, "0");
+        return (hours ? hours + ":" : "") + minutes + ":" + rest;
+      }
+
+      function renderTime() {
+        if (!Number.isFinite(player.duration) || player.duration <= 0) return;
+        progress.max = player.duration;
+        progress.disabled = !hostMode || busy;
+        if (!previewing) progress.value = player.currentTime;
+        time.textContent = format(progress.valueAsNumber) + " / " + format(player.duration);
+        progress.setAttribute("aria-valuetext", time.textContent);
+      }
+      for (const event of ["timeupdate", "durationchange", "seeked"]) {
+        player.addEventListener(event, renderTime);
+      }
+      progress.addEventListener("input", () => {
+        previewing = true;
+        renderTime();
+      });
+      progress.addEventListener("pointercancel", () => {
+        previewing = false;
+        renderTime();
+      });
+      progress.addEventListener("change", () => {
+        previewing = false;
+        control("seek", progress.valueAsNumber);
+      });
+
+      function updateFullLabel() {
+        const expanded = document.fullscreenElement === screen || screen.classList.contains("expanded");
+        full.textContent = expanded ? "退出全屏" : "全屏";
+      }
+      document.addEventListener("fullscreenchange", updateFullLabel);
+      document.addEventListener("keydown", event => {
+        if (event.key === "Escape") {
+          screen.classList.remove("expanded");
+          updateFullLabel();
+        }
+      });
+      full.addEventListener("click", async () => {
+        if (document.fullscreenElement === screen) {
+          await document.exitFullscreen();
+        } else if (screen.classList.contains("expanded")) {
+          screen.classList.remove("expanded");
+        } else {
+          try {
+            await screen.requestFullscreen();
+          } catch {
+            screen.classList.add("expanded");
+          }
+        }
+        updateFullLabel();
+      });
+
       function applyState() {
         if (!state || mediaFailed) return;
         join.hidden = joined && !needsClick;
         const serverNow = state.now + performance.now() - state.receivedAt;
         const expected = state.position +
           (state.playing ? Math.max(0, serverNow - state.changedAt) / 1000 : 0);
-        if (Number.isFinite(player.duration) && expected >= player.duration) {
+        if (Number.isFinite(player.duration) && player.duration > 0 && expected >= player.duration) {
           player.pause();
           status.textContent = "本场放映已结束。";
-          join.hidden = true;
+          if (joined && !player.seeking && player.currentTime < player.duration) player.currentTime = player.duration;
           return;
         }
         status.textContent = state.playing ? "放映进行中" :
@@ -114,6 +210,8 @@
         joined = true;
         needsClick = false;
         player.hidden = false;
+        bar.hidden = false;
+        renderTime();
         applyState();
       });
       player.addEventListener("loadedmetadata", applyState);
@@ -123,18 +221,32 @@
         status.textContent = "视频加载失败，请确认 Mux 视频已就绪、播放 ID 为 Public 且网络正常。";
       });
       host.hidden = !hostMode;
-      host.addEventListener("submit", async event => {
+      host.addEventListener("submit", event => {
         event.preventDefault();
+        control(event.submitter?.value ?? "play");
+      });
+      async function control(action, position) {
+        if (busy || !hostMode) return;
+        if (!password.value.trim()) {
+          hostStatus.textContent = "请先输入房主口令。";
+          password.focus();
+          renderTime();
+          return;
+        }
+        busy = true;
+        progress.disabled = true;
         for (const button of host.querySelectorAll("button")) button.disabled = true;
         try {
-          await request(event.submitter?.value ?? "play", document.querySelector("#key").value.trim());
+          await request(action, password.value.trim(), position);
           hostStatus.textContent = "控播操作已同步。";
         } catch (error) {
           hostStatus.textContent = error.message === "403" ? "房主口令不正确。" : "同步失败，请重试。";
         } finally {
+          busy = false;
+          renderTime();
           for (const button of host.querySelectorAll("button")) button.disabled = false;
         }
-      });
+      }
 
       player.setAttribute("playback-id", id);
       async function poll() {
