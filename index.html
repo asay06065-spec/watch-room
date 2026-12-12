@@ -97,6 +97,35 @@
     #choose { background:#70e0bd; color:#122820; font-weight:600; }
     #choose:disabled { opacity:.5; }
     #library-note { color:#bbc4cd; font-size:.9rem; flex-basis:100%; }
+    #subtitle-panel { margin: .7rem 0; border: 1px solid #383d43; border-radius: 10px; background: #1a1d21; }
+    #subtitle-panel summary { padding: .8rem 1rem; cursor:pointer; color:#70e0bd; }
+    #sub-film { color: #d5dae0; font-size:.9rem; overflow-wrap:anywhere; margin-left:.4rem; }
+    .sub-content { padding:0 1rem .8rem; }
+    .sub-content p, .sub-content small { display:block; color:#c1c8cf; margin:.4rem 0 .75rem; line-height:1.55; }
+    .sub-content input { max-width:100%; box-sizing:border-box; }
+    .sub-content input[type=text] { background:#101316; border:1px solid #535963; border-radius:6px; width:10rem; }
+    .sub-content input[type=checkbox] { width:1.1rem; height:1.1rem; accent-color:#70e0bd; }
+    .sub-content button { padding:.45rem .7rem; background:#31363c; }
+    .sub-content button:disabled { opacity:.6; }
+    #sub-files { width:min(100%,20rem); padding:0; margin:0; font-size:.85rem; }
+    #sub-files::file-selector-button { border:0; background:#333a40; color:#fff; border-radius:6px; cursor:pointer; padding:.6rem; }
+    #sub-save { background:#70e0bd; color:#122820; font-weight:600; }
+    .sub-actions, .sub-row { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; margin:.4rem 0; }
+    .sub-row { background:#23272b; border-radius:8px; padding:.4rem .65rem; overflow-wrap:anywhere; }
+    .sub-row span { flex:1; min-width:8rem; }
+    .sub-row small { flex-basis:100%; margin:0; }
+    #sub-message { color:#8ce8cd; font-size:.92rem; }
+    #sub-warnings, #sub-message[data-error=true] { color:#ffd393; white-space:pre-line; font-size:.9rem; }
+    #stage { position:relative; container-type:inline-size; }
+    #overlay { position:absolute; z-index:1; pointer-events:none; inset:auto 3% 7%; text-align:center;
+      white-space:pre-line; line-height:1.32; font-size:clamp(14px, 3.15cqw, 6.2vh);
+      overflow-wrap:anywhere; font-weight:500; color:white; text-shadow:0 1px 3px #000; }
+    #overlay span { background:#000b; padding:.06em .25em; box-decoration-break:clone; -webkit-box-decoration-break:clone; }
+    #overlay span:empty { display:none; }
+    #screen:is(:fullscreen,.expanded) #stage { flex:1; min-height:0; height:0; }
+    #screen:is(:fullscreen,.expanded) #stage mux-player { height:100%; }
+    #screen:is(:fullscreen,.expanded):not(.idle) #overlay { bottom:max(8%,var(--bar-offset,84px)); }
+
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -104,6 +133,26 @@
   <main>
     <h1>同步放映室<span id="audience" hidden>在线观众 —</span></h1>
     <p id="status" role="status">请打开房主发给你的完整放映链接。</p>
+    <details id="subtitle-panel" hidden>
+      <summary>管理字幕 <span id="sub-film"></span></summary>
+      <div class="sub-content">
+        <p>为当前影片添加可切换字幕。原片只在本机读取。保存后，持有该影片公开播放 ID 的人可以读取字幕。</p>
+        <div id="saved-tracks"></div>
+        <div class="sub-actions">
+          <label for="sub-files">选择原片或字幕</label>
+          <input id="sub-files" type="file" accept=".mkv,.mks,.srt,.ass,.ssa,.vtt" multiple>
+          <button id="sub-reset" type="button" hidden>取消选择</button>
+        </div>
+        <small>支持 MKV 文字轨以及 SRT、ASS、SSA、VTT 文件。PGS、VobSub 图片字幕需另配文字版。</small>
+        <div id="sub-drafts"></div>
+        <div id="sub-warnings"></div>
+        <div class="sub-actions">
+          <button id="sub-save" type="button" hidden>保存并同步字幕</button>
+          <span id="sub-message" role="status"></span>
+        </div>
+      </div>
+    </details>
+
     <section id="screen" hidden>
     <button id="join" type="button" hidden>加入放映</button>
     <form id="host" hidden>
@@ -118,8 +167,11 @@
       </div>
       <p id="host-status" role="status"></p>
     </form>
+    <div id="stage">
     <mux-player id="player" prefer-playback="mse" stream-type="on-demand" preload="metadata"
                 nohotkeys hidden></mux-player>
+      <div id="overlay" aria-hidden="true"><span></span></div>
+    </div>
     <div id="bar" hidden>
       <span id="time">00:00 / --:--</span>
       <input id="progress" type="range" min="0" max="1" step="0.1" value="0" disabled aria-label="放映进度">
@@ -240,6 +292,7 @@
           }
           videos.disabled = !items.size;
           if (items.has(currentVideo)) videos.value = currentVideo;
+          describeFilm();
           refresh.textContent = "刷新片库";
           note.textContent = items.size ? "共 " + items.size + " 部 · 切换后所有人暂停在开头。" : "请确认视频为 Ready、Public，且令牌与视频属于同一环境。";
         } catch (error) {
@@ -425,15 +478,263 @@
       let observedTracks;
       let captionList = [];
       let captionTimer;
+      const subPanel = document.querySelector("#subtitle-panel");
+      const subFilm = document.querySelector("#sub-film");
+      const subInput = document.querySelector("#sub-files");
+      const subSave = document.querySelector("#sub-save");
+      const subReset = document.querySelector("#sub-reset");
+      const subMessage = document.querySelector("#sub-message");
+      const subWarnings = document.querySelector("#sub-warnings");
+      const draftBox = document.querySelector("#sub-drafts");
+      const savedBox = document.querySelector("#saved-tracks");
+      const overlay = document.querySelector("#overlay span");
+      const byLabel = label => "local:" + label;
+      let extra = [], selectedExtra, revision = -1, loading = false, saving = false;
+      let pollAfter = 0, epoch = 0, fileJob = 0, reader = null, readingFile = false;
+      let pending = [], warnings = [], refreshMenu = true;
+      function notifySub(msg, error = false) {
+        subMessage.dataset.error = String(error);
+        subMessage.textContent = msg;
+      }
+      function describeFilm() {
+        if (!hostMode || !currentVideo) return;
+        const item = [...videos.options].find(o=>o.value===currentVideo);
+        const name = item?.text || "当前影片 · " + (Number.isFinite(player.duration) ? format(player.duration) + " · " : "") + currentVideo.slice(-8);
+        if (subFilm.textContent !== name) subFilm.textContent = name;
+      }
+      function renderExtra() {
+        let body = "";
+        if (selectedExtra && joined && !player.hidden && Number.isFinite(player.currentTime)) {
+          const {cues,ends} = selectedExtra;
+          const ms = Math.floor(player.currentTime*1000);
+          let l=0, r=cues.length;
+          while(l<r) {
+            const m=(l+r)>>1;
+            if(cues[m][0]<=ms) l=m+1; else r=m;
+          }
+          const lines=[];
+          for(let i=l-1;i>=0 && ends[i]>ms && lines.length<5;i--){
+            if (cues[i][1]>ms) lines.unshift(cues[i][2]);
+          }
+          body=lines.join("\n");
+        }
+        if (overlay.textContent !== body) overlay.textContent=body;
+      }
+      let subFrame;
+      function renderLoop() {
+        clearTimeout(subFrame);
+        renderExtra();
+        if (selectedExtra && !player.paused) subFrame=setTimeout(renderLoop,75);
+      }
+      for (const e of ["playing","pause","seeked","ended","loadedmetadata"]) player.addEventListener(e,renderLoop);
+      player.addEventListener("timeupdate",renderExtra);
+      player.addEventListener("loadedmetadata",describeFilm);
+      if (typeof ResizeObserver !== "undefined") {
+        new ResizeObserver(()=>screen.style.setProperty("--bar-offset",(bar.offsetHeight+8)+"px")).observe(bar);
+      }
+      function updateButtons() {
+        subInput.disabled = saving || readingFile;
+        subSave.hidden = !pending.length;
+        subSave.disabled = saving || readingFile || revision<0;
+        subReset.hidden = !pending.length && !readingFile && !warnings.length;
+        subReset.disabled = saving;
+        for (const el of subPanel.querySelectorAll(".sub-row button,.sub-row input")) el.disabled = saving;
+      }
+      function resetFiles() {
+        fileJob++;
+        reader?.terminate();
+        reader=null;
+        readingFile=false;
+        pending=[];
+        warnings=[];
+        subWarnings.textContent="";
+        subInput.value="";
+        draftBox.replaceChildren();
+        notifySub("");
+        updateButtons();
+      }
+      subReset.onclick=resetFiles;
+      function newMovie() {
+        epoch++;
+        selectedExtra=undefined;
+        extra=[];
+        revision=-1;
+        loading=saving=false;
+        refreshMenu=true;
+        pollAfter=0;
+        resetFiles();
+        savedBox.replaceChildren();
+        subPanel.hidden=!hostMode;
+        describeFilm();
+        renderLoop();
+      }
+      function acceptTracks(data) {
+        if (data.rev < revision) return;
+        revision=data.rev;
+        extra=data.tracks.map(t=>{
+          let max=0;
+          return {...t,ends:t.cues.map(c=>max=Math.max(max,c[1]))};
+        });
+        savedBox.replaceChildren();
+        if(hostMode)for (const t of extra) {
+          const row=document.createElement("div");
+          row.className="sub-row";
+          const label=document.createElement("span");
+          label.textContent=t.label+" · "+t.cues.length+" 条";
+          const remove=document.createElement("button");
+          remove.type="button";
+          remove.textContent="移除";
+          remove.onclick=()=>{
+            if(confirm("从放映室移除这部影片的「"+t.label+"」字幕？所有观众都会同步更新。")) saveTracks([],[t.label]);
+          };
+          row.append(label,remove);
+          savedBox.append(row);
+        }
+        refreshMenu=true;
+        scheduleCaptions();
+        updateButtons();
+      }
+      const subEndpoint=()=>new URL("/subtitles/"+encodeURIComponent(currentVideo),workerOrigin);
+      async function loadTracks(force=false) {
+        if (!currentVideo || saving || loading || !(hostMode||joined) ||
+            (!force && Date.now()<pollAfter)) return;
+        const at=epoch;
+        loading=true;
+        pollAfter=Date.now()+20000;
+        const url=subEndpoint();
+        if(revision>=0)url.searchParams.set("since",revision);
+        try {
+          const res=await fetch(url,{signal:AbortSignal.timeout(12000),cache:"no-store"});
+          if(res.status===204)return;
+          if(!res.ok)throw Error();
+          const data=await res.json();
+          if(at!==epoch||saving)return;
+          acceptTracks(data);
+          if(subMessage.textContent.startsWith("暂时无法读取")) notifySub("");
+        } catch {
+          if(at===epoch){
+            pollAfter=Date.now()+5000;
+            if(hostMode)notifySub("暂时无法读取放映室字幕，正在重试…",true);
+          }
+        } finally { if(at===epoch)loading=false; }
+      }
+      subPanel.addEventListener("toggle",()=>{if(subPanel.open)loadTracks(true)});
+      async function saveTracks(put,drop) {
+        if (saving || !currentVideo || revision<0) return;
+        const key=password.value.trim();
+        if(!key){notifySub("请先在下方输入房主口令。",true);password.focus();return}
+        const at=epoch;
+        saving=true;
+        updateButtons();
+        notifySub("正在同步字幕…");
+        let conflict=false;
+        try {
+          const body=JSON.stringify({base:revision,put,drop});
+          if(new Blob([body]).size>1500000)throw Error("413");
+          const result=await fetch(subEndpoint(),{
+            method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+key},
+            body,signal:AbortSignal.timeout(25000),redirect:"error"
+          });
+          if(!result.ok)throw Error(String(result.status));
+          const data=await result.json();
+          if(at!==epoch)return;
+          if(put.length) {
+            const preferred=put.find(t=>/中英|双语/.test(t.label))||put.find(t=>/中文|简体|繁体/.test(t.label))||put[0];
+            captionChoices.set(currentVideo,byLabel(preferred.label));
+            resetFiles();
+          }
+          acceptTracks(data);
+          notifySub(put.length?"已保存。在线观众约 20 秒内可在字幕菜单选择。":"已移除这条放映室字幕。");
+        }catch(e) {
+          if(at!==epoch)return;
+          conflict=e.message==="409";
+          notifySub(({"403":"房主口令不正确。","409":"其他页面已更新字幕，请核对后重试。","400":"字幕格式或时间范围不正确，请检查字幕。",
+            "413":"每部影片最多 12 轨、合计 1.5 MB。请减少轨道或精简字幕。"})[e.message] || "同步未确认，请检查网络及已保存列表后再试。",true);
+        }finally{
+          if(at===epoch){saving=false;updateButtons();if(conflict)loadTracks(true)}
+        }
+      }
+      subSave.onclick=()=>{
+        const chosen=pending.filter(p=>p.box.checked);
+        if(!chosen.length){notifySub("请勾选至少一条字幕。",true);return}
+        const put=chosen.map(p=>({label:p.name.value.trim(),cues:p.t.cues}));
+        if(put.some(t=>!t.label)||new Set(put.map(t=>t.label)).size!==put.length) {
+          notifySub("每条字幕都需要一个不同的名称。",true);return;
+        }
+        const clashes=put.filter(t=>extra.some(x=>x.label===t.label));
+        if(clashes.length&&!confirm("保存将替换同名放映室字幕「"+clashes.map(t=>t.label).join("、")+"」，继续吗？"))return;
+        if(chosen.some(p=>p.mismatch)&&!confirm("所选文件与放映影片的时长有差异，可能不同步。确认仍然添加？"))return;
+        saveTracks(put,[]);
+      };
+      function addDraft(t,file,duration) {
+        const mismatch=Number.isFinite(player.duration)&&player.duration>0&&
+          ((duration&&Math.abs(player.duration-duration)>5)||t.cues.at(-1)[1]>player.duration*1000+5000);
+        const row=document.createElement("div");
+        row.className="sub-row";
+        const box=document.createElement("input");
+        box.type="checkbox";
+        box.checked=true;
+        box.setAttribute("aria-label","选中字幕 "+(pending.length+1));
+        const name=document.createElement("input");
+        name.type="text";
+        name.maxLength=40;
+        name.setAttribute("aria-label","字幕名称 "+(pending.length+1));
+        let i=1;
+        name.value=t.label;
+        while(pending.some(p=>p.name.value===name.value)) name.value=t.label+" "+(++i);
+        const count=document.createElement("span");
+        count.textContent=t.cues.length+" 条 · "+format(t.cues[0][0]/1000)+" 至 "+format(t.cues.at(-1)[1]/1000);
+        const preview=document.createElement("small");
+        preview.textContent=file.name+" · "+t.cues[Math.floor(t.cues.length/2)][2].slice(0,130).replace(/\n/g," / ");
+        row.append(box,name,count,preview);
+        draftBox.append(row);
+        pending.push({t,box,name,mismatch});
+        if(mismatch)warnings.push(file.name+" 时长与当前影片不一致，请核对版本。");
+      }
+      subInput.onchange=async()=>{
+        const files=[...subInput.files];
+        if(!files.length || !currentVideo || saving)return;
+        subInput.value="";
+        const job=++fileJob;
+        readingFile=true;
+        updateButtons();
+        for(const file of files){
+          notifySub("本机读取中 · "+file.name);
+          try{
+            const data=await new Promise((resolve,reject)=>{
+              reader=new Worker("./room-reader.js?v=1");
+              reader.onmessage=({data})=>{
+                if(data.error)reject(Error(data.error));
+                else if(data.result)resolve(data.result);
+                else notifySub("本机读取中 "+data.progress+"% · "+file.name);
+              };
+              reader.onerror=()=>reject(Error("本机解析器未加载，请刷新后重试。"));
+              reader.postMessage(file);
+            });
+            if(job!==fileJob)return;
+            for(const t of data.tracks)addDraft(t,file,data.duration);
+            warnings.push(...new Set(data.warnings.map(s=>file.name+" · "+s.replace(/^轨道 \d+ 是/,"含"))));
+          }catch(e){if(job!==fileJob)return;warnings.push(file.name+" · "+e.message)}
+          finally{if(job===fileJob){reader?.terminate();reader=null}}
+        }
+        readingFile=false;
+        subWarnings.textContent=warnings.join("\n");
+        updateButtons();
+        notifySub(pending.length?"核对影片、勾选字幕并编辑名称，再保存。仅同步字幕名称、时间和文字。":"未找到可添加的文字字幕。",!pending.length);
+      };
+
+
       const captionId = t => JSON.stringify([t.language, t.label]);
-      function chooseCaptions(selected) {
+      function chooseCaptions(selected, custom) {
+        selectedExtra=custom;
+        renderLoop();
         for (const t of captionList) {
           // Keep the last cue loaded while captions are off, including on paused frames.
           if (selected && t !== selected && t.mode !== "disabled") t.mode = "disabled";
           if (!selected && t.mode === "showing") t.mode = "hidden";
         }
         if (selected && selected.mode !== "showing") selected.mode = "showing";
-        subtitles.value = selected ? captionId(selected) : "";
+        subtitles.value = custom ? byLabel(custom.label) : selected ? captionId(selected) : "";
       }
       function updateCaptions() {
         const tracks = player.textTracks;
@@ -445,20 +746,33 @@
           observedTracks = tracks;
         }
         const next = Array.from(tracks || []).filter(t => t.kind === "subtitles" || t.kind === "captions");
-        if (next.length !== captionList.length || next.some((t, i) => captionList[i] !== t)) {
+        if (refreshMenu || next.length !== captionList.length || next.some((t, i) => captionList[i] !== t)) {
+          refreshMenu = false;
           captionList = next;
           subtitles.replaceChildren(new Option("字幕关闭", ""));
           for (const t of next) {
             subtitles.add(new Option(t.label || t.language || "字幕", captionId(t)));
           }
+          for (const t of extra) {
+            const name=next.some(x=>x.label===t.label)?t.label+" · 放映室":t.label;
+            subtitles.add(new Option(name,byLabel(t.label)));
+          }
         }
-        subtitles.hidden = !next.length;
-        if (!next.length) return;
-        const preferred = captionChoices.get(currentVideo);
-        const selected = preferred === undefined
-          ? next.find(t => t.label === "中英双语") || next.find(t => t.mode === "showing")
-          : next.find(t => captionId(t) === preferred);
-        chooseCaptions(selected);
+        subtitles.hidden = !next.length && !extra.length;
+        let preferred=captionChoices.get(currentVideo);
+        if (preferred?.startsWith("local:") && !extra.some(t=>byLabel(t.label)===preferred)) {
+          captionChoices.delete(currentVideo);
+          preferred=undefined;
+        }
+        let selected=next.find(t=>captionId(t)===preferred);
+        let custom=extra.find(t=>byLabel(t.label)===preferred);
+        if (preferred===undefined) {
+          selected=next.find(t=>t.label==="中英双语");
+          if(!selected)custom=extra.find(t=>/中英|双语/.test(t.label))||extra.find(t=>/中文|简体|繁体/.test(t.label));
+          if(!custom&&!selected)selected=next.find(t=>t.mode==="showing");
+          if(!selected&&!custom)custom=extra[0];
+        }
+        chooseCaptions(selected,custom);
       }
       function scheduleCaptions() {
         clearTimeout(captionTimer);
@@ -466,7 +780,7 @@
       }
       subtitles.addEventListener("change", () => {
         captionChoices.set(currentVideo, subtitles.value);
-        chooseCaptions(captionList.find(t => captionId(t) === subtitles.value));
+        chooseCaptions(captionList.find(t=>captionId(t)===subtitles.value),extra.find(t=>byLabel(t.label)===subtitles.value));
         subtitles.blur();
         reveal();
       });
@@ -540,6 +854,7 @@
         if (video !== currentVideo || (!id && generation !== state.generation)) {
           const same = video === currentVideo;
           currentVideo = video;
+          if (!same) newMovie();
           generation = state.generation;
           player.pause();
           previewing = needsClick = mediaFailed = false;
@@ -566,6 +881,7 @@
           join.textContent = "加入放映";
           enableControls();
         }
+        loadTracks();
         if (mediaFailed) return;
         join.hidden = joined && !needsClick;
         const serverNow = state.now + performance.now() - state.receivedAt;
@@ -597,6 +913,7 @@
         }
       }
 
+      join.addEventListener("click", () => queueMicrotask(renderLoop));
       join.addEventListener("click", () => {
         joined = true;
         needsClick = false;
