@@ -61,6 +61,12 @@
       #bar button { width: 38px; }
       #time { font-size: .75rem; }
     }
+    #library { display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; padding:.45rem 0; }
+    #library select { flex:1; min-width: min(100%, 15rem); max-width:100%; padding:.6rem; font:inherit;
+      border:1px solid #45494f; border-radius:6px; background:#202326; }
+    #choose { background:#70e0bd; color:#122820; font-weight:600; }
+    #choose:disabled { opacity:.5; }
+    #library-note { color:#bbc4cd; font-size:.9rem; flex-basis:100%; }
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -74,6 +80,12 @@
       <label>房主口令 <input id="key" type="password" required autocomplete="off"></label>
       <button type="submit" value="play">开始 / 继续</button>
       <button type="submit" value="pause">暂停</button>
+      <div id="library" hidden>
+        <button type="button" id="refresh">读取片库</button>
+        <select id="videos" aria-label="Mux 片库" disabled><option>请先输入房主口令</option></select>
+        <button type="button" id="choose" disabled>切换影片</button>
+        <span id="library-note" role="status">换片后所有人将暂停在新片开头。</span>
+      </div>
       <p id="host-status" role="status"></p>
     </form>
     <mux-player id="player" stream-type="on-demand" preload="metadata"
@@ -113,7 +125,7 @@
     const hostStatus = document.querySelector("#host-status");
     const player = document.querySelector("#player");
 
-    if (id && /^[a-zA-Z0-9_-]+$/.test(id)) {
+    if (!id || /^[a-zA-Z0-9_-]+$/.test(id)) {
       status.textContent = "正在连接放映室…";
       const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([id, session])));
       const room = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
@@ -153,6 +165,68 @@
       let needsClick = false;
       let starting = false;
       let mediaFailed = false;
+      let currentVideo;
+      let generation;
+      const library = document.querySelector("#library");
+      const videos = document.querySelector("#videos");
+      const refresh = document.querySelector("#refresh");
+      const choose = document.querySelector("#choose");
+      const note = document.querySelector("#library-note");
+      library.hidden = !hostMode || !!id;
+      let reading = false;
+      function enableControls() {
+        for (const button of host.querySelectorAll('[type="submit"]')) button.disabled = busy || !currentVideo;
+        refresh.disabled = busy || reading;
+        choose.disabled = busy || reading || !videos.value || videos.disabled;
+      }
+      enableControls();
+      async function readLibrary() {
+        if (reading || busy || library.hidden) return;
+        const key = password.value.trim();
+        if (!key) { password.focus(); note.textContent = "请先输入房主口令。"; return; }
+        reading = true;
+        videos.disabled = true;
+        videos.replaceChildren(new Option("正在读取…",""));
+        enableControls();
+        note.textContent = "正在读取 Mux 片库…";
+        try {
+          const api = new URL("/library", workerOrigin);
+          const items = new Map();
+          do {
+            const response = await fetch(api, {headers:{Authorization:"Bearer " + key}, signal:AbortSignal.timeout(15000)});
+            if (!response.ok) throw new Error(String(response.status));
+            const page = await response.json();
+            for (const item of page.videos) items.set(item.id,item);
+            if (!page.cursor) break;
+            api.searchParams.set("cursor",page.cursor);
+          } while (true);
+          if (password.value.trim() !== key) throw new Error("403");
+          videos.replaceChildren(new Option(items.size ? "选择影片" : "暂无可播放影片",""));
+          for (const item of items.values()) {
+            const date = new Date(Number(item.created)*1000).toLocaleDateString("zh-CN");
+            videos.add(new Option(item.title + " · " + format(item.duration) + " · " + date, item.id));
+          }
+          videos.disabled = !items.size;
+          if (items.has(currentVideo)) videos.value = currentVideo;
+          refresh.textContent = "刷新片库";
+          note.textContent = items.size ? "共 " + items.size + " 部 · 切换后所有人暂停在开头。" : "请确认视频为 Ready、Public，且令牌与视频属于同一环境。";
+        } catch (error) {
+          videos.replaceChildren(new Option("片库不可用",""));
+          note.textContent = ({"403":"请核对房主口令。","503":"请先在 Cloudflare 配置 Mux 只读令牌。",
+            "401":"请检查 Mux 令牌与 Video 读取权限。","429":"请求过于频繁，请稍后再试。"})[error.message] || "读取失败，请稍后重试。";
+        } finally { reading = false; enableControls(); }
+      }
+      refresh.onclick = readLibrary;
+      videos.onchange = enableControls;
+      password.addEventListener("input", () => {
+        videos.disabled = true;
+        videos.replaceChildren(new Option("请读取片库",""));
+        enableControls();
+      });
+      password.addEventListener("keydown", event => {
+        if (!library.hidden && event.key === "Enter") { event.preventDefault(); readLibrary(); }
+      });
+      choose.onclick = () => { if (videos.value) control("select",videos.value); };
 
       async function request(action, key, position) {
         const url = new URL(endpoint);
@@ -161,6 +235,8 @@
         if (action) {
           url.searchParams.set("action", action);
           if (action === "seek") url.searchParams.set("position", position);
+          if (action === "select") url.searchParams.set("video",position);
+          else if (!id) url.searchParams.set("generation",generation);
           options.method = "POST";
           options.headers = { Authorization: `Bearer ${key}` };
         }
@@ -296,12 +372,37 @@
       });
 
       function applyState() {
-        if (!state || mediaFailed) return;
+        if (!state) return;
+        const video = id || state.video;
+        if (!video) {
+          status.textContent = hostMode ? "输入房主口令，读取片库并选择影片。" : "等待房主选片，影片会自动出现。";
+          return;
+        }
+        if (video !== currentVideo || (!id && generation !== state.generation)) {
+          const same = video === currentVideo;
+          currentVideo = video;
+          generation = state.generation;
+          player.pause();
+          previewing = needsClick = mediaFailed = false;
+          progress.value = 0;
+          progress.disabled = true;
+          time.textContent = "00:00 / --:--";
+          if (same && player.readyState) player.currentTime = 0;
+          else player.setAttribute("playback-id", video);
+          if (!id && hostMode) {
+            joined = true;
+            player.hidden = bar.hidden = false;
+            if ([...videos.options].some(option => option.value === video)) videos.value = video;
+          }
+          join.textContent = "加入放映";
+          enableControls();
+        }
+        if (mediaFailed) return;
         join.hidden = joined && !needsClick;
         const serverNow = state.now + performance.now() - state.receivedAt;
         const expected = state.position +
           (state.playing ? Math.max(0, serverNow - state.changedAt) / 1000 : 0);
-        if (Number.isFinite(player.duration) && player.duration > 0 && expected >= player.duration) {
+        if (player.readyState && Number.isFinite(player.duration) && player.duration > 0 && expected >= player.duration) {
           player.pause();
           status.textContent = "本场放映已结束。";
           if (joined && !player.seeking && player.currentTime < player.duration) player.currentTime = player.duration;
@@ -356,20 +457,20 @@
         }
         busy = true;
         progress.disabled = true;
-        for (const button of host.querySelectorAll("button")) button.disabled = true;
+        enableControls();
         try {
           await request(action, password.value.trim(), position);
-          hostStatus.textContent = "控播操作已同步。";
+          hostStatus.textContent = action === "select" ? "已切换，点击「开始 / 继续」放映。" : "控播操作已同步。";
         } catch (error) {
           hostStatus.textContent = error.message === "403" ? "房主口令不正确。" : "同步失败，请重试。";
         } finally {
           busy = false;
           renderTime();
-          for (const button of host.querySelectorAll("button")) button.disabled = false;
+          enableControls();
         }
       }
 
-      player.setAttribute("playback-id", id);
+
       async function poll() {
         try {
           await request();
@@ -378,7 +479,7 @@
           if (joined) player.pause();
           if (!mediaFailed) status.textContent = "连接中断，正在重试…";
         } finally {
-          if (!mediaFailed) setTimeout(poll, 2000);
+          setTimeout(poll, 2000);
         }
       }
       poll();
