@@ -61,15 +61,35 @@
       #bar button { width: 38px; }
       #time { font-size: .75rem; }
     }
-    #subtitles {
-      width: 7.4rem; max-width: 30vw; padding: .45rem .3rem; font: inherit; font-size: .9rem;
+    #quality, #subtitles {
+      min-width: 0; padding: .45rem .3rem; font: inherit; font-size: .9rem;
       color: #f3f4f6; border: 1px solid #45494f; border-radius: 6px; background: #202326;
       cursor: pointer; text-overflow: ellipsis;
     }
-    #subtitles:focus-visible { outline: 2px solid #70e0bd; outline-offset: 2px; }
-    @media (max-width: 520px) {
-      #bar:has(#subtitles:not([hidden])) #time { order: -2; flex-basis: 100%; }
-      #subtitles { width: 6.5rem; font-size: .82rem; max-width: 35vw; }
+    #quality { width: 7.9rem; font-variant-numeric: tabular-nums; }
+    #quality:disabled { cursor: default; opacity: .78; }
+    #subtitles { width: 6.5rem; }
+    #bar select:focus-visible { outline: 2px solid #70e0bd; outline-offset: 2px; }
+    @media (max-width: 680px) {
+      #time { order: -2; }
+      #progress { flex-basis: calc(100% - 10rem); flex-grow: 1; }
+      #bar::after { content: ""; order: -1; flex-basis: 100%; height: 0; }
+      #volume { width: auto; flex: 1 1 0; min-width: 2.4rem; max-width: 7rem; }
+      #quality { width: 7.1rem; }
+      #subtitles { width: 5.8rem; }
+      #bar select { font-size: .82rem; padding-inline: .16rem; }
+    }
+    @media (max-width: 380px) {
+      #bar { padding-inline: .18rem; }
+      #bar button { width: 32px; }
+      #quality { width: 6.4rem; }
+      #subtitles { width: 5rem; }
+      #bar select { font-size: .76rem; padding-inline: 0; }
+    }
+    @media (max-width: 350px) {
+      #quality { order: 2; width: 48%; }
+      #subtitles { order: 3; width: 48%; margin-left: auto; }
+      #bar:has(#subtitles:not([hidden])) #volume { flex-basis: 50%; max-width: none; }
     }
     #library { display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; padding:.45rem 0; }
     #library select { flex:1; min-width: min(100%, 15rem); max-width:100%; padding:.6rem; font:inherit;
@@ -98,7 +118,7 @@
       </div>
       <p id="host-status" role="status"></p>
     </form>
-    <mux-player id="player" stream-type="on-demand" preload="metadata"
+    <mux-player id="player" prefer-playback="mse" stream-type="on-demand" preload="metadata"
                 nohotkeys hidden></mux-player>
     <div id="bar" hidden>
       <span id="time">00:00 / --:--</span>
@@ -114,6 +134,7 @@
         </svg>
       </button>
       <input id="volume" type="range" min="0" max="100" value="100" aria-label="音量">
+      <select id="quality" aria-label="清晰度" title="清晰度" disabled><option value="-1">自动</option></select>
       <select id="subtitles" aria-label="字幕" title="字幕" hidden><option value="">字幕关闭</option></select>
       <button id="full" type="button" title="全屏" aria-label="全屏">
         <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -325,6 +346,80 @@
       player.addEventListener("volumechange", showVolume);
       player.addEventListener("loadedmetadata", showVolume);
 
+      const quality = document.querySelector("#quality");
+      const autoOption = quality.options[0];
+      let renditions;
+      let qualitySignature = "";
+      let qualityTimer;
+      function showResolution() {
+        const pixels = player.videoHeight;
+        const now = pixels ? pixels + "p" : "";
+        const label = now ? "自动 · " + now : "自动";
+        if (autoOption.text !== label) autoOption.text = label;
+        quality.title = (quality.disabled ? "当前仅支持自动清晰度" : "清晰度") +
+          (now ? " · 正在播放 " + now : "");
+      }
+      function updateQuality() {
+        const list = player.media?.videoRenditions ?? player.videoRenditions;
+        if (list !== renditions) {
+          for (const event of ["addrendition", "removerendition", "change"]) {
+            renditions?.removeEventListener(event, scheduleQuality);
+            list?.addEventListener(event, scheduleQuality);
+          }
+          renditions = list;
+        }
+        // Sort the menu only. Mux uses the original rendition indices.
+        const choices = Array.from(list || [], (r, index) => ({
+          index, height: r.height, width: r.width, bitrate: r.bitrate || 0,
+        })).filter(r => r.height > 0).sort((a,b) => b.height - a.height || b.bitrate - a.bitrate);
+        const signature = JSON.stringify(choices);
+        if (qualitySignature !== signature) {
+          qualitySignature = signature;
+          quality.replaceChildren(autoOption);
+          for (const r of choices) {
+            const repeated = choices.some(other => other !== r && other.height === r.height);
+            const rate = repeated && r.bitrate ? " · " + Math.round(r.bitrate / 1000) + " kb/s" : "";
+            const option = new Option(r.height + "p" + rate, String(r.index));
+            option.title = r.width + " × " + r.height;
+            quality.add(option);
+          }
+        }
+        quality.disabled = choices.length < 2;
+        const index = list?.selectedIndex ?? -1;
+        quality.value = choices.some(r => r.index === index) ? String(index) : "-1";
+        showResolution();
+      }
+      function scheduleQuality() {
+        clearTimeout(qualityTimer);
+        qualityTimer = setTimeout(updateQuality, 30);
+      }
+      quality.addEventListener("change", () => {
+        const index = Number(quality.value);
+        if (renditions && (index === -1 || renditions[index])) {
+          renditions.selectedIndex = index;
+          // Mux can skip the mode change when the next buffered level already matches.
+          queueMicrotask(() => {
+            const hls = player.media?._hls;
+            if (hls && Number.isInteger(hls.manualLevel) && hls.manualLevel !== index &&
+                (index === -1 || hls.levels?.[index]?.height === renditions[index]?.height)) {
+              hls.nextLevel = index;
+            }
+          });
+        }
+        scheduleQuality();
+        quality.blur();
+        reveal();
+      });
+      for (const event of ["emptied", "loadstart", "loadedmetadata", "loadeddata", "canplay", "playing"]) {
+        player.addEventListener(event, scheduleQuality);
+      }
+      player.addEventListener("resize", showResolution);
+      player.addEventListener("timeupdate", () => {
+        if (quality.value === "-1" && player.videoHeight && autoOption.text !== "自动 · " + player.videoHeight + "p") {
+          showResolution();
+        }
+      });
+
       const subtitles = document.querySelector("#subtitles");
       const captionChoices = new Map();
       let observedTracks;
@@ -385,7 +480,7 @@
         clearTimeout(idleTimer);
         if (!screen.matches(":fullscreen, .expanded")) return;
         idleTimer = setTimeout(() => {
-          if (!holding && !needsClick && !busy && document.activeElement !== password && document.activeElement !== subtitles) {
+          if (!holding && !needsClick && !busy && document.activeElement !== password && document.activeElement !== subtitles && document.activeElement !== quality) {
             screen.classList.add("idle");
           } else {
             reveal();
@@ -454,8 +549,15 @@
           subtitles.hidden = true;
           captionList = [];
           scheduleCaptions();
+          if (!same) {
+            quality.disabled = true;
+            quality.value = "-1";
+            autoOption.text = "自动";
+            qualitySignature = "";
+          }
           if (same && player.readyState) player.currentTime = 0;
           else player.setAttribute("playback-id", video);
+          scheduleQuality();
           if (!id && hostMode) {
             joined = true;
             player.hidden = bar.hidden = false;
