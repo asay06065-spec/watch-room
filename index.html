@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="strict-origin">
+  <title>同步放映室</title>
+  <script src="https://cdn.jsdelivr.net/npm/@mux/mux-player@3" defer></script>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #131416; }
+    body { max-width: 60rem; margin: 3rem auto; padding: 0 1rem; color: #f3f4f6; }
+    h1 { font-size: 1.6rem; }
+    button { font: inherit; padding: .65rem 1rem; margin-bottom: 1rem; }
+    mux-player { display: block; width: 100%; aspect-ratio: 16 / 9; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>同步放映室</h1>
+    <p id="status" role="status">请打开房主发给你的完整放映链接。</p>
+    <button id="join" type="button" hidden>加入放映</button>
+    <mux-player id="player" stream-type="on-demand" preload="metadata" hidden></mux-player>
+  </main>
+  <script type="module">
+    const params = new URLSearchParams(location.hash.slice(1));
+    const playbackId = params.get("id");
+    const token = params.get("token");
+    const start = Date.parse(params.get("start") ?? "");
+    const player = document.querySelector("#player");
+    const status = document.querySelector("#status");
+    const join = document.querySelector("#join");
+
+    if (playbackId && token && Number.isFinite(start)) {
+      status.textContent = "正在加载播放器…";
+      const loaded = await Promise.race([
+        customElements.whenDefined("mux-player").then(() => true),
+        new Promise(resolve => setTimeout(resolve, 12000, false)),
+      ]);
+      if (loaded) {
+        setupScreening();
+      } else {
+        status.textContent = "播放器未能加载，请刷新后重试。";
+      }
+    }
+
+    function setupScreening() {
+      const elapsed = () => Math.max(0, (Date.now() - start) / 1000);
+      let joined = false;
+      let stopped = false;
+
+      function stop(message) {
+        stopped = true;
+        clearInterval(clock);
+        player.pause();
+        join.hidden = true;
+        status.textContent = message;
+      }
+
+      function sync(force = false) {
+        if (stopped || !Number.isFinite(player.duration)) return;
+        const expected = elapsed();
+        if (expected >= player.duration) {
+          stop("本场放映已结束。");
+        } else if (joined && !player.seeking &&
+                   (force || Math.abs(player.currentTime - expected) > 2)) {
+          player.currentTime = expected;
+        }
+      }
+
+      function update() {
+        if (stopped) return;
+        if (joined) {
+          if (!player.paused) sync();
+          return;
+        }
+        const seconds = Math.ceil((start - Date.now()) / 1000);
+        join.disabled = seconds > 0;
+        status.textContent = seconds > 0 ? `距开播 ${seconds} 秒` : "放映已开始。";
+      }
+
+      const clock = setInterval(update, 1000);
+      player.addEventListener("loadedmetadata", () => sync());
+      player.addEventListener("play", () => sync(true));
+      player.addEventListener("ended", () => stop("本场放映已结束。"));
+      player.addEventListener("error", () => {
+        stop("视频加载失败，请房主检查播放 ID 或邀请链接是否过期。");
+      });
+      join.addEventListener("click", async () => {
+        if (joined || stopped || Date.now() < start) return;
+        joined = true;
+        player.hidden = false;
+        join.hidden = true;
+        sync(true);
+        if (stopped) return;
+        try {
+          await player.play();
+          if (!stopped) status.textContent = "放映进行中";
+        } catch {
+          if (stopped) return;
+          joined = false;
+          join.hidden = false;
+          join.textContent = "重试播放";
+        }
+      });
+      player.setAttribute("playback-token", token);
+      player.setAttribute("playback-id", playbackId);
+      join.hidden = false;
+      update();
+    }
+  </script>
+</body>
+</html>
